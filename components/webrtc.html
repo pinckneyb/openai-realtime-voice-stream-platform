@@ -1,0 +1,467 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Realtime WebRTC</title>
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; margin: 16px; }
+    .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    .col { display: flex; flex-direction: column; gap: 8px; }
+    .pane { border: 1px solid #ddd; padding: 8px; border-radius: 8px; min-height: 120px; }
+    #status { font-weight: 600; }
+    button { padding: 8px 12px; }
+    select { padding: 6px 8px; }
+    #assistant-audio { width: 100%; margin-top: 8px; }
+    pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
+    .small { font-size: 12px; color: #666; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <button id="start">Start</button>
+    <button id="stop" disabled>Stop</button>
+    <button id="mute" disabled>Mute</button>
+    <button id="cancel" disabled>Cancel</button>
+    <button id="update" disabled>Update session</button>
+    <button id="export-txt" disabled>Export TXT</button>
+    <button id="export-vtt" disabled>Export VTT</button>
+          <label>
+            Voice
+            <select id="voice">
+              <option>alloy</option>
+              <option>ash</option>
+              <option>ballad</option>
+              <option>coral</option>
+              <option>echo</option>
+              <option>fable</option>
+              <option>onyx</option>
+              <option>nova</option>
+              <option>sage</option>
+              <option>shimmer</option>
+              <option selected>verse</option>
+            </select>
+          </label>
+    <span id="status">idle</span>
+    <span id="err" class="small" style="color:#b00;margin-left:8px;"></span>
+  </div>
+
+  <div class="row" style="margin-top:12px;">
+    <div class="col" style="flex:1;">
+      <div class="pane">
+        <div class="small">Assistant streaming text</div>
+        <pre id="assistant-text"></pre>
+      </div>
+    </div>
+    <div class="col" style="flex:1;">
+      <div class="pane">
+        <div class="small">User transcript</div>
+        <pre id="user-text"></pre>
+      </div>
+    </div>
+  </div>
+
+  <audio id="assistant-audio" autoplay></audio>
+
+  <script>
+    const startBtn = document.getElementById('start');
+    const stopBtn = document.getElementById('stop');
+    const muteBtn = document.getElementById('mute');
+    const cancelBtn = document.getElementById('cancel');
+    const updateBtn = document.getElementById('update');
+    const exportTxtBtn = document.getElementById('export-txt');
+    const exportVttBtn = document.getElementById('export-vtt');
+    const statusEl = document.getElementById('status');
+    const assistantTextEl = document.getElementById('assistant-text');
+    const userTextEl = document.getElementById('user-text');
+    const voiceSel = document.getElementById('voice');
+    const audioEl = document.getElementById('assistant-audio');
+    const errEl = document.getElementById('err');
+
+    let pc = null;
+    let micStream = null;
+    let dataChannel = null;
+    let isMuted = false;
+    
+    // Transcript buffer for conversation history
+    const transcript = []; // {role: 'user'|'assistant', text: '...', tsStart, tsEnd, id} entries
+    let userBuf = "", assistantBuf = "";
+    let userSegmentId = null, assistantSegmentId = null;
+    let userTsStart = null, assistantTsStart = null;
+
+    const setStatus = (s) => { statusEl.textContent = s; };
+    const setError = (m) => { errEl.textContent = m || ''; };
+    const enableControls = (connected) => {
+      startBtn.disabled = connected;
+      stopBtn.disabled = !connected;
+      muteBtn.disabled = !connected;
+      cancelBtn.disabled = !connected;
+      updateBtn.disabled = !connected;
+      exportTxtBtn.disabled = !connected || transcript.length === 0;
+      exportVttBtn.disabled = !connected || transcript.length === 0;
+      voiceSel.disabled = connected; // change via Update session while connected
+    };
+
+    function logAssistantDelta(text) {
+      assistantTextEl.textContent += text;
+    }
+    function setUserTranscript(text) {
+      userTextEl.textContent = text;
+    }
+
+    // Helper functions for transcript management
+    function updateUserText(text) {
+      userTextEl.textContent = text;
+    }
+
+    function updateAssistantText(text) {
+      assistantTextEl.textContent = text;
+    }
+
+    function updateTranscriptDisplay() {
+      // Update the transcript display with the running conversation
+      const pending = [];
+      if (userBuf) pending.push({ role: "user", text: userBuf });
+      if (assistantBuf) pending.push({ role: "assistant", text: assistantBuf });
+      const fullTranscript = [...transcript, ...pending];
+      
+      // Optional: Log the full transcript for debugging
+      console.log("Full transcript:", fullTranscript);
+    }
+
+    function getTranscriptText() {
+      const pending = [];
+      if (userBuf) pending.push({ role: "user", text: userBuf, tsStart: userTsStart, tsEnd: Date.now(), id: userSegmentId });
+      if (assistantBuf) pending.push({ role: "assistant", text: assistantBuf, tsStart: assistantTsStart, tsEnd: Date.now(), id: assistantSegmentId });
+      return [...transcript, ...pending];
+    }
+
+    // Export transcript functions
+    function exportTranscriptTXT() {
+      const fullTranscript = getTranscriptText();
+      const txtContent = fullTranscript
+        .map(entry => `${entry.role.toUpperCase()}: ${entry.text}`)
+        .join('\n\n');
+      
+      const blob = new Blob([txtContent], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `transcript_${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function exportTranscriptVTT() {
+      const fullTranscript = getTranscriptText();
+      const vttContent = ['WEBVTT', '', ...fullTranscript
+        .filter(entry => entry.tsStart && entry.tsEnd)
+        .map(entry => {
+          const startTime = new Date(entry.tsStart).toISOString().slice(11, 23).replace('.', ',');
+          const endTime = new Date(entry.tsEnd).toISOString().slice(11, 23).replace('.', ',');
+          return `${startTime} --> ${endTime}\n${entry.role.toUpperCase()}: ${entry.text}\n`;
+        })
+      ].join('\n');
+      
+      const blob = new Blob([vttContent], { type: 'text/vtt' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `transcript_${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.vtt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+
+    async function fetchEphemeral() {
+      const url = 'http://localhost:8000/mint-ephemeral?voice=' + encodeURIComponent(voiceSel.value);
+      const r = await fetch(url, { method: 'GET', credentials: 'include' });
+      if (!r.ok) {
+        const t = await r.text();
+        throw new Error('mint failed: ' + t);
+      }
+      const j = await r.json();
+      if (!j.client_secret || !j.client_secret.value) {
+        throw new Error('No client_secret in response');
+      }
+      return j.client_secret.value;
+    }
+
+      async function start() {
+        try {
+          const startTime = Date.now();
+          setStatus('starting');
+          setError('');
+          assistantTextEl.textContent = '';
+          userTextEl.textContent = '';
+
+          console.log("Starting WebRTC connection...");
+          micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          console.log("Microphone access:", Date.now() - startTime, "ms");
+
+        const realtimeURL = "https://api.openai.com/v1/realtime?model=gpt-realtime";
+        const token = await fetchEphemeral();
+        console.log("Token fetch:", Date.now() - startTime, "ms");
+
+        pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+        
+        // Add connection state logging
+        pc.addEventListener("iceconnectionstatechange", () => console.log("iceConnectionState:", pc.iceConnectionState));
+        pc.addEventListener("connectionstatechange", () => console.log("connectionState:", pc.connectionState));
+        pc.onconnectionstatechange = () => {
+          setStatus(pc.connectionState);
+          if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+            enableControls(false);
+          }
+        };
+
+        // 1) Data channel BEFORE offer
+        dataChannel = pc.createDataChannel("oai-events");
+        
+        // Clear transcript buffers for new session
+        transcript.length = 0;
+        userBuf = "";
+        assistantBuf = "";
+        userSegmentId = null;
+        assistantSegmentId = null;
+        userTsStart = null;
+        assistantTsStart = null;
+
+        dataChannel.onopen = () => {
+          console.log("dc open");
+          // Enable user-side transcription with improved config
+          dataChannel.send(JSON.stringify({
+            type: "session.update",
+            session: {
+              // ASR with language and domain prompt for better accuracy
+              input_audio_transcription: {
+                model: "gpt-4o-mini-transcribe", // or use snapshot ID for stability
+                language: "en",
+                prompt: "Technical docs, code terms, API names, software development."
+              },
+              // Let the server detect turns automatically for cleaner chunks
+              turn_detection: { type: "server_vad" },
+              modalities: ["audio", "text"]
+            }
+          }));
+        };
+
+        dataChannel.onmessage = (ev) => {
+          console.log("dc msg:", ev.data);
+          try {
+            const msg = JSON.parse(ev.data);
+            const now = Date.now();
+            
+            switch (msg.type) {
+              // Assistant text stream (names vary by model snapshot)
+              case "response.text.delta":
+              case "response.output_text.delta":
+                if (!assistantTsStart) assistantTsStart = now;
+                if (!assistantSegmentId) assistantSegmentId = msg.response_id || `assistant_${now}`;
+                assistantBuf += (msg.delta || "");
+                updateAssistantText(assistantBuf);
+                break;
+
+              case "response.text.done":
+              case "response.output_text.done":
+                if (assistantBuf.trim()) {
+                  transcript.push({ 
+                    role: "assistant", 
+                    text: assistantBuf.trim(),
+                    tsStart: assistantTsStart,
+                    tsEnd: now,
+                    id: assistantSegmentId
+                  });
+                }
+                assistantBuf = "";
+                assistantSegmentId = null;
+                assistantTsStart = null;
+                updateTranscriptDisplay();
+                break;
+
+              // User mic transcript stream (enable input_audio_transcription in session)
+              case "response.audio_transcript.delta":
+              case "conversation.item.input_audio_transcription.delta":
+                if (!userTsStart) userTsStart = now;
+                if (!userSegmentId) userSegmentId = msg.item_id || `user_${now}`;
+                userBuf += (msg.delta || "");
+                updateUserText(userBuf);
+                break;
+
+              case "response.audio_transcript.done":
+              case "conversation.item.input_audio_transcription.done":
+                if (userBuf.trim()) {
+                  transcript.push({ 
+                    role: "user", 
+                    text: userBuf.trim(),
+                    tsStart: userTsStart,
+                    tsEnd: now,
+                    id: userSegmentId
+                  });
+                }
+                userBuf = "";
+                userSegmentId = null;
+                userTsStart = null;
+                updateTranscriptDisplay();
+                break;
+
+              // Legacy events for backward compatibility
+              case "input_audio_transcription.completed":
+                if (msg.transcript) {
+                  transcript.push({ 
+                    role: "user", 
+                    text: msg.transcript,
+                    tsStart: now - 1000, // estimate
+                    tsEnd: now,
+                    id: `user_legacy_${now}`
+                  });
+                  updateTranscriptDisplay();
+                }
+                break;
+
+              default:
+                // Optional: console.log("other event:", msg.type);
+                break;
+            }
+          } catch (e) {
+            console.error("Error parsing data channel message:", e);
+          }
+        };
+
+        // 2) Remote audio sink
+        pc.ontrack = ({ streams }) => { audioEl.srcObject = streams[0]; };
+
+        // 3) Mic track BEFORE offer
+        micStream.getTracks().forEach(t => pc.addTrack(t, micStream));
+
+        // 4) Create offer
+        const offer = await pc.createOffer({ offerToReceiveAudio: true });
+        await pc.setLocalDescription(offer);
+        console.log("Offer created:", Date.now() - startTime, "ms");
+
+        // 5) Don't wait for ICE complete - use trickle ICE for faster startup
+        // Just send the offer immediately and let candidates trickle in
+
+        // Debug logging
+        console.log("Offer has audio m= line?", /m=audio/.test(pc.localDescription.sdp));
+        console.log("Offer has datachannel?", /m=application/.test(pc.localDescription.sdp));
+
+        // 6) POST SDP to OpenAI
+        console.log("POSTing to:", realtimeURL);
+        console.log("Using token:", token.substring(0, 20) + "...");
+        console.log("SDP length:", pc.localDescription.sdp.length);
+        
+        const resp = await fetch(realtimeURL, {
+          method: "POST",
+          body: pc.localDescription.sdp,
+          headers: {
+            "Authorization": `Bearer ${token}`,
+            "Content-Type": "application/sdp",
+            "Accept": "application/sdp",
+            "OpenAI-Beta": "realtime=v1"
+          }
+        });
+        
+        console.log("Response status:", resp.status, resp.statusText);
+        
+        if (!resp.ok) {
+          const responseText = await resp.text();
+          console.error("Realtime answer failed", responseText);
+          throw new Error(`Realtime answer failed: ${resp.status} ${responseText}`);
+        }
+        
+        const answerSDP = await resp.text();
+        console.log("Answer SDP length:", answerSDP.length);
+        console.log("SDP exchange:", Date.now() - startTime, "ms");
+
+        // 7) Apply answer
+        await pc.setRemoteDescription({ type: "answer", sdp: answerSDP });
+
+        enableControls(true);
+        setStatus('connected');
+
+        // 8) Start a turn (example). Send an input event to make it talk.
+        if (dataChannel.readyState === 'open') {
+          dataChannel.send(JSON.stringify({
+            type: "input_audio_buffer.start",
+          }));
+        }
+
+        // Performance timing logs
+        console.log("WebRTC connection established successfully!");
+        console.log("Total connection time:", Date.now() - startTime, "ms");
+      } catch (err) {
+        console.error(err);
+        setError(String(err.message || err));
+        setStatus('error');
+        enableControls(false);
+      }
+    }
+
+      async function stop() {
+        try {
+          if (dataChannel) { try { dataChannel.close(); } catch {} }
+          if (pc) { try { pc.close(); } catch {} }
+          if (micStream) { micStream.getTracks().forEach(t => t.stop()); }
+        } finally {
+          pc = null; dataChannel = null; micStream = null; isMuted = false;
+          audioEl.srcObject = null;
+          
+          // Clear transcript buffers
+          transcript.length = 0;
+          userBuf = "";
+          assistantBuf = "";
+          userSegmentId = null;
+          assistantSegmentId = null;
+          userTsStart = null;
+          assistantTsStart = null;
+          userTextEl.textContent = "";
+          assistantTextEl.textContent = "";
+          
+          enableControls(false);
+          setStatus('idle');
+        }
+      }
+
+    function muteToggle() {
+      if (!micStream) return;
+      const track = micStream.getAudioTracks()[0];
+      isMuted = !isMuted;
+      track.enabled = !isMuted;
+      muteBtn.textContent = isMuted ? 'Unmute' : 'Mute';
+    }
+
+    function sendJson(msg) {
+      if (dataChannel && dataChannel.readyState === 'open') {
+        dataChannel.send(JSON.stringify(msg));
+      }
+    }
+
+    function cancelReply() {
+      sendJson({ type: 'response.cancel' });
+    }
+
+        function updateSession() {
+          const newVoice = voiceSel.value;
+          sendJson({ type: 'session.update', session: { voice: newVoice } });
+        }
+
+        // Add voice change handler
+        voiceSel.addEventListener('change', () => {
+          if (dataChannel && dataChannel.readyState === 'open') {
+            updateSession();
+          }
+        });
+
+    startBtn.addEventListener('click', start);
+    stopBtn.addEventListener('click', stop);
+    muteBtn.addEventListener('click', muteToggle);
+    cancelBtn.addEventListener('click', cancelReply);
+    updateBtn.addEventListener('click', updateSession);
+    exportTxtBtn.addEventListener('click', exportTranscriptTXT);
+    exportVttBtn.addEventListener('click', exportTranscriptVTT);
+  </script>
+</body>
+</html>
+
+
